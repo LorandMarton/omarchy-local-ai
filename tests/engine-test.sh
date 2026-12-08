@@ -115,6 +115,60 @@ for role in ("model", "draft"):
 check("hardware rejects ram_class", any("per chip" in e for e in a.validate_recipe("model", dict(recipe, hardware=[{"gpu": "amd-strix-halo", "ram_class": 64, "measured": "measurements/model.toml"}]), {"server": runtime})))
 check("hardware rejects duplicate chip entries", any("duplicate measurement" in e for e in a.validate_recipe("model", dict(recipe, hardware=[{"gpu": "amd-strix-halo", "measured": "measurements/model.toml"}, {"gpu": "amd-strix-halo", "measured": "measurements/model.toml"}]), {"server": runtime})))
 check("hardware rejects non-string platform without crashing", any(".platform" in e for e in a.validate_recipe("model", dict(recipe, hardware=[{"gpu": "amd-strix-halo", "platform": [], "measured": "measurements/model.toml"}]), {"server": runtime})))
+# A field of the wrong type is an error to report, never a traceback, and a recipe on a runtime
+# that fails its own check is told so rather than checked against it.
+def no_crash(validate):
+  try:
+    return validate()
+  except Exception as error:
+    return [f"crashed: {type(error).__name__}: {error}"]
+for name, mutate, fragment in (
+  ("devices that aren't a list", lambda r: r.update(run={"devices": 1}), ".run.devices"),
+  ("an argument input that isn't a string", lambda r: r["inputs"].update(ctx={"arg": []}), "bad argument name"),
+  ("an environment input that isn't a string", lambda r: r["inputs"].update(key={"env": []}), "bad environment variable name"),
+  ("a paired runtime's command that isn't a list", lambda r: r.update(pair={"nodes": 2, "master_port": 29500}, run={"network": "fabric"},
+                                                                       listen={"host": "--host", "port": "--port"}, command=1), ".command"),
+  ("a paired runtime's reserved that isn't a list", lambda r: r.update(pair={"nodes": 2, "master_port": 29500}, run={"network": "fabric"},
+                                                                        listen={"host": "--host", "port": "--port"}, reserved=1), ".reserved"),
+):
+  changed = copy.deepcopy(runtime)
+  mutate(changed)
+  found = no_crash(lambda: a.validate_runtime("server", changed))
+  check(f"runtime reports {name} without crashing", any(fragment in e for e in found) and not any(e.startswith("crashed") for e in found), "\n".join(found))
+for field, value in (("gpus", 1), ("inputs", 1), ("reserved", 1), ("reserved", [[]])):
+  catalog = a.Catalog.__new__(a.Catalog)
+  catalog.root, catalog.meta, catalog.best = None, {"schema": a.SCHEMA}, {}
+  catalog.runtimes, catalog.recipes = {"server": dict(copy.deepcopy(runtime), **{field: value})}, {"model": copy.deepcopy(recipe)}
+  found = no_crash(catalog.errors)
+  check(f"a runtime's {field} = {value!r} fails the runtime, and its recipes say so without crashing",
+        any(e.startswith("runtimes/server") for e in found) and "recipes/model.runtime: runtime 'server' doesn't validate" in found
+        and not any(e.startswith("crashed") for e in found), "\n".join(found))
+cpu_rt = dict(copy.deepcopy(runtime), gpus=["cpu"], run={}, port=0)
+found = no_crash(lambda: a.Catalog.errors(type("C", (), {"root": None, "meta": {"schema": a.SCHEMA}, "best": {},
+                 "runtimes": {"server": cpu_rt}, "recipes": {"model": dict(recipe, variant=[dict(variant, peak_gpu_gib=0)])}})()))
+check("a recipe on a broken runtime isn't held to a GPU runtime's rules",
+      any(".port" in e for e in found) and not any(".peak_gpu_gib" in e for e in found), "\n".join(found))
+check("a recipe on a GPU runtime that validates still needs GPU memory",
+      any(".peak_gpu_gib" in e for e in a.validate_recipe("model", dict(recipe, variant=[dict(variant, peak_gpu_gib=0)]), {"server": runtime})))
+with tempfile.TemporaryDirectory() as root:
+  os.makedirs(os.path.join(root, "reviews"))
+  with open(os.path.join(root, "reviews", "r.toml"), "wb") as handle:
+    handle.write(b"image = \"\xff\"\n")
+  found = no_crash(lambda: a.validate_runtime("server", dict(runtime, tier="third-party", review="reviews/r.toml"), root))
+  check("a review that isn't UTF-8 is reported without crashing", any(".review:" in e for e in found) and not any(e.startswith("crashed") for e in found), "\n".join(found))
+for name, changed, fragment in (
+  ("a runtime that isn't a name", dict(recipe, runtime=[]), "unknown runtime"),
+  ("file patterns that aren't strings", dict(recipe, artifacts=[dict(artifact, files=[1, {}, "model.gguf"])]), ".files[0]"),
+):
+  found = no_crash(lambda: a.validate_recipe("model", changed, {"server": runtime}))
+  check(f"recipe reports {name} without crashing", any(fragment in e for e in found) and not any(e.startswith("crashed") for e in found), "\n".join(found))
+for name, best, recipes, fragment in (
+  ("a recipe name that isn't a string", {"class": [dict(entry, recipes=[{}])]}, {"model": recipe}, "unknown recipe"),
+  ("a recipe whose hardware isn't a list", {"class": [entry]}, {"model": dict(recipe, hardware=1)}, "no measured"),
+  ("a recipe whose GPU isn't a string", {"class": [entry]}, {"model": dict(recipe, hardware=[{"gpu": [], "measured": "m.toml"}])}, "no measured"),
+):
+  found = no_crash(lambda: a.validate_best(best, recipes))
+  check(f"best.toml reports {name} without crashing", any(fragment in e for e in found) and not any(e.startswith("crashed") for e in found), "\n".join(found))
 check("identical best selectors are rejected", any("same selectors" in e for e in a.validate_best({"class": [entry, entry]}, {"model": recipe})))
 check("best accepts another RAM class for a measured GPU", not a.validate_best({"class": [dict(entry, ram_class=128)]}, {"model": recipe}))
 check("best cannot recommend on an unmeasured GPU", any("no measured" in e for e in a.validate_best({"class": [dict(entry, gpu="nvidia-gb10")]}, {"model": recipe})))

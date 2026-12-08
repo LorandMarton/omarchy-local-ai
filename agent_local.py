@@ -147,7 +147,7 @@ GPU_CLASSES = {"nvidia-n1x": "nvidia-gb10"}
 
 
 def gpu_class(family):
-  return GPU_CLASSES.get(family, family)
+  return GPU_CLASSES.get(family, family) if isinstance(family, str) else family
 
 
 def runtime_is_cpu(runtime):
@@ -1000,13 +1000,14 @@ def validate_runtime(rid, runtime, root=None):
           for field in ("publisher", "reviewer", "date", "license_url", "license_sha256", "checked"):
             if not data.get(field):
               errors.append(f"{where}.review: missing {field}")
-        except tomllib.TOMLDecodeError as error:
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
           errors.append(f"{where}.review: {error}")
   # The GPUs its image works on, each a vendor or a GPU class (or ["cpu"] for CPU-only runtimes),
   # and only what its devices reach: an NVIDIA GPU through CDI, an AMD or Intel one through the
   # render node, CPU with no GPU devices.
   gpus = runtime.get("gpus")
-  devices = runtime.get("run", {}).get("devices", []) if isinstance(runtime.get("run"), dict) else []
+  devices = runtime["run"].get("devices", []) if isinstance(runtime.get("run"), dict) else []
+  devices = devices if isinstance(devices, list) else []
   if gpus == ["cpu"]:
     if devices:
       errors.append(f"{where}.gpus: cpu can't use GPU devices {devices}")
@@ -1087,10 +1088,12 @@ def validate_runtime(rid, runtime, root=None):
       if name != "model" or target is not True:
         errors.append(f"{where}.inputs.{name}: only the model can be positional, as {{ positional = true }}")
       continue
-    if kind == "env" and not ENV_RE.match(str(target)):
+    if kind == "env" and not (isinstance(target, str) and ENV_RE.match(target)):
       errors.append(f"{where}.inputs.{name}: bad environment variable name")
-    if kind == "arg" and not ARG_RE.match(str(target)):
+      continue
+    if kind == "arg" and not (isinstance(target, str) and ARG_RE.match(target)):
       errors.append(f"{where}.inputs.{name}: bad argument name")
+      continue
     if (kind, target) in targets:
       errors.append(f"{where}.inputs.{name}: same target as {targets[(kind, target)]}")
     targets[(kind, target)] = name
@@ -1176,12 +1179,14 @@ def validate_pair_runtime(where, runtime, run):
       if not ENV_RE.match(key) or key == KEY_ENV or key in PAIR_NCCL:
         errors.append(f"{where}.pair.{name}.{key}: not an allowed variable name ({', '.join(PAIR_NCCL)} are the engine's)")
       _safe_string(value, f"{where}.pair.{name}.{key}", errors)
+  command = runtime.get("command", [])
+  reserved = runtime.get("reserved", [])
   listen = runtime.get("listen")
   if not (isinstance(listen, dict) and set(listen) == {"host", "port"} and all(isinstance(v, str) and ARG_RE.match(v) for v in listen.values())):
     errors.append(f"{where}.listen: a host-network runtime names its bind flags, as {{ host = '--host', port = '--port' }}")
-  elif any(flag in runtime.get("command", []) for flag in listen.values()):
+  elif isinstance(command, list) and any(flag in command for flag in listen.values()):
     errors.append(f"{where}.command: the engine sets {', '.join(listen.values())} itself")
-  elif not all(flag in runtime.get("reserved", []) for flag in listen.values()):
+  elif not (isinstance(reserved, list) and all(flag in reserved for flag in listen.values())):
     errors.append(f"{where}.reserved: must reserve {', '.join(listen.values())}")
   return errors
 
@@ -1192,7 +1197,7 @@ INPUTS = ("text", "image")
 REASONING_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
 
 
-def validate_recipe(rid, recipe, runtimes, root=None):
+def validate_recipe(rid, recipe, runtimes, root=None, invalid_runtimes=()):
   errors = []
   where = f"recipes/{rid}"
   if not ID_RE.match(rid):
@@ -1230,8 +1235,11 @@ def validate_recipe(rid, recipe, runtimes, root=None):
   if "input" in recipe and not (isinstance(recipe["input"], list) and "text" in recipe["input"] and all(item in INPUTS for item in recipe["input"]) and len(set(recipe["input"])) == len(recipe["input"])):
     errors.append(f"{where}.input: must list text and optionally image")
   runtime_id = recipe.get("runtime")
-  runtime = runtimes.get(runtime_id)
-  if runtime is None:
+  runtime = runtimes.get(runtime_id) if isinstance(runtime_id, str) else None
+  if isinstance(runtime_id, str) and runtime_id in invalid_runtimes:
+    errors.append(f"{where}.runtime: runtime '{runtime_id}' doesn't validate")
+    runtime = {}
+  elif runtime is None:
     errors.append(f"{where}.runtime: unknown runtime '{runtime_id}'")
     runtime = {}
   inputs = runtime.get("inputs", {})
@@ -1278,8 +1286,7 @@ def validate_recipe(rid, recipe, runtimes, root=None):
     if not isinstance(files, list) or not files:
       errors.append(f"{at}.files: must be a non-empty list")
       files = []
-    for findex, pattern in enumerate(files):
-      _safe_relpath(pattern, f"{at}.files[{findex}]", errors, glob=True)
+    files = [pattern for findex, pattern in enumerate(files) if _safe_relpath(pattern, f"{at}.files[{findex}]", errors, glob=True)]
     if "dest" in artifact:
       _safe_relpath(artifact["dest"], f"{at}.dest", errors)
     for role in ROLES:
@@ -1318,7 +1325,7 @@ def validate_recipe(rid, recipe, runtimes, root=None):
       continue
     if not isinstance(variant.get("peak_ram_gib"), (int, float)) or isinstance(variant.get("peak_ram_gib"), bool) or variant["peak_ram_gib"] <= 0:
       errors.append(f"{at}.peak_ram_gib: must be a positive number")
-    cpu_rt = runtime_is_cpu(runtime)
+    cpu_rt = runtime_is_cpu(runtime) or not runtime
     if (not isinstance(variant.get("peak_gpu_gib"), (int, float)) or isinstance(variant.get("peak_gpu_gib"), bool)
         or (variant["peak_gpu_gib"] < 0 if cpu_rt else variant["peak_gpu_gib"] <= 0)):
       errors.append(f"{at}.peak_gpu_gib: must be a {'non-negative' if cpu_rt else 'positive'} number")
@@ -1427,7 +1434,7 @@ def validate_best(best, recipes):
         continue
       listed += [(field, kind, name) for name in values]
     for field, kind, name in listed:
-      recipe = recipes.get(name)
+      recipe = recipes.get(name) if isinstance(name, str) else None
       if recipe is None:
         errors.append(f"{where}: unknown recipe '{name}'")
         continue
@@ -1440,7 +1447,7 @@ def validate_best(best, recipes):
         continue
       qualified = any(
         gpu_class(hw.get("gpu")) == gpu_class(entry.get("gpu"))
-        for hw in recipe.get("hardware", []) if isinstance(hw, dict)
+        for hw in (recipe.get("hardware") if isinstance(recipe.get("hardware"), list) else []) if isinstance(hw, dict)
       )
       if not qualified:
         errors.append(f"{where}: recipe '{name}' has no measured [[hardware]] entry for this GPU")
@@ -1473,10 +1480,15 @@ class Catalog:
     errors = []
     if self.meta.get("schema") != SCHEMA:
       errors.append(f"catalog.toml: schema {self.meta.get('schema')} is not {SCHEMA}")
+    invalid = set()
     for rid, runtime in self.runtimes.items():
-      errors += validate_runtime(rid, runtime, self.root)
+      found = validate_runtime(rid, runtime, self.root)
+      errors += found
+      if found:
+        invalid.add(rid)
+    valid = {rid: runtime for rid, runtime in self.runtimes.items() if rid not in invalid}
     for rid, recipe in self.recipes.items():
-      errors += validate_recipe(rid, recipe, self.runtimes, self.root)
+      errors += validate_recipe(rid, recipe, valid, self.root, invalid)
     errors += validate_best(self.best, self.recipes)
     return errors
 
@@ -1484,7 +1496,7 @@ class Catalog:
 def load_catalog_dir(root):
   try:
     return Catalog(root)
-  except (OSError, tomllib.TOMLDecodeError) as error:
+  except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
     raise LocalError(f"Catalog at {root} can't be read: {error}")
 
 
